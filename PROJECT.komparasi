@@ -1,0 +1,717 @@
+// =============================================================================
+// PROJECT_komparasi.cpp
+// Sistem Analisis Komparasi Kripto Hybrid (MPI + OpenMP) & Benchmark Interaktif
+//
+// Fitur Utama:
+//  1. Menu Interaktif & Argumen CLI (Bisa pilih Use Case agar cepat saat diuji):
+//     - Use Case 1: Eksekusi Hybrid Cepat (Langsung jalankan MPI + OpenMP tanpa tunggu Serial)
+//     - Use Case 2: Komparasi Lengkap (Serial 1 Thread vs Variasi Thread OpenMP vs Multi-Laptop)
+//     - Use Case 3: Custom Use Case (Pilih sendiri file CSV kripto, jumlah thread, & jumlah simulasi)
+//  2. Bebas memilih dataset kripto mana saja yang ada di folder kerja (atau input manual)
+//  3. Otomatis menghitung Speedup, Efisiensi (%), distribusi beban per laptop (Rank MPI),
+//     Laporan Analisis Kripto (MoM, vs BTC, Prediksi 30H, VaR 5%), & Validasi Numerik GBM
+//  4. Menyimpan hasil otomatis ke 'hasil_benchmark_komparasi.csv' & 'hasil_analisis_crypto.csv'
+//
+// Cara Compile (CMD di C:\UAS_MPI atau F11 di Dev-C++):
+//   g++ -std=c++11 -O3 -fopenmp PROJECT_komparasi.cpp -I"C:\Program Files (x86)\Microsoft SDKs\MPI\Include" -L"C:\Program Files (x86)\Microsoft SDKs\MPI\Lib\x64" -lmsmpi -o C:\UAS_MPI\PROJECT.exe
+//
+// Contoh Use Case lewat CMD:
+//   - Uji cepat 1 laptop (1 juta simulasi, 4 thread, hanya Bitcoin & Ethereum):
+//     mpiexec -n 1 PROJECT.exe --mode 1 --sims 1000000 --threads 4 --files coin_Bitcoin.csv coin_Ethereum.csv
+//   - Uji komparasi lengkap 2 laptop (5 juta simulasi, 4 thread, semua koin):
+//     mpiexec -hosts 2 IP_A 1 IP_B 1 -wdir C:\UAS_MPI C:\UAS_MPI\PROJECT.exe --mode 2 --sims 5000000 --threads 4
+// =============================================================================
+
+#include <iostream>
+#include <fstream>
+#include <sstream>
+#include <vector>
+#include <string>
+#include <cstring>
+#include <cstdint>
+#include <cstdio>
+#include <cmath>
+#include <algorithm>
+#include <iomanip>
+#include <set>
+
+// Kompatibilitas header MS-MPI untuk MinGW / TDM-GCC
+#ifndef _Out_writes_
+#define _Out_writes_(x)
+#endif
+#ifndef _Out_writes_opt_
+#define _Out_writes_opt_(x)
+#endif
+#ifndef _Out_writes_bytes_
+#define _Out_writes_bytes_(x)
+#endif
+#ifndef _Out_writes_bytes_opt_
+#define _Out_writes_bytes_opt_(x)
+#endif
+#ifndef _In_reads_
+#define _In_reads_(x)
+#endif
+#ifndef _In_reads_opt_
+#define _In_reads_opt_(x)
+#endif
+#ifndef _In_reads_bytes_
+#define _In_reads_bytes_(x)
+#endif
+#ifndef _Inout_updates_
+#define _Inout_updates_(x)
+#endif
+
+#include <mpi.h>
+#include <omp.h>
+
+using namespace std;
+
+static const double TWO_PI = 6.28318530717958647692;
+static const double Z05 = -1.6448536269514722;   // Kuantil 5% normal baku
+static const int HARI_PREDIKSI = 30;
+static const int VAR_SAMPLES = 120000;           // Total sampel untuk estimasi VaR 5%
+static const double SQRT2 = 1.4142135623730951;
+
+struct Koin {
+    string file, simbol, bulan_lalu, bulan_ini;
+    double harga_lalu = 0.0, S0 = 0.0, mom = 0.0;
+    double mu = 0.0, sigma = 0.0;
+};
+
+struct HasilKoin {
+    double mean_mc = 0.0, mean_eksak = 0.0, z_mean = 0.0;
+    double pturun_mc = 0.0, pturun_eksak = 0.0, z_pturun = 0.0;
+    double var5_mc = 0.0, var5_eksak = 0.0;
+    bool valid = true;
+};
+
+struct BarisBenchmark {
+    string skenario;
+    int jumlah_laptop;
+    int thread_per_laptop;
+    int total_worker;
+    double waktu_detik;
+    double speedup;
+    double efisiensi_persen;
+};
+
+// Generator acak cepat & thread-safe (SplitMix64 + Xoshiro256** + Box-Muller)
+struct FastRNG {
+    uint64_t s[4];
+
+    static uint64_t splitmix64(uint64_t &x) {
+        uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+
+    FastRNG(uint64_t seed) {
+        for (int i = 0; i < 4; i++) s[i] = splitmix64(seed);
+    }
+
+    inline uint64_t next_u64() {
+        const uint64_t result = ((s[1] * 5) << 7 | (s[1] * 5) >> 57) * 9;
+        const uint64_t t = s[1] << 17;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= t;
+        s[3] = (s[3] << 45) | (s[3] >> 19);
+        return result;
+    }
+
+    inline double next_uniform() {
+        return ((next_u64() >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    }
+
+    inline void next_normal_pair(double &z0, double &z1) {
+        double u1 = next_uniform();
+        double u2 = next_uniform();
+        double r = sqrt(-2.0 * log(u1));
+        double theta = TWO_PI * u2;
+        z0 = r * cos(theta);
+        z1 = r * sin(theta);
+    }
+};
+
+double Phi(double x) {
+    return 0.5 * erfc(-x / SQRT2);
+}
+
+bool baca_dataset_kripto(const string &nama_file, string &simbol_out,
+                         vector<string> &tanggal_out, vector<double> &close_out) {
+    ifstream file(nama_file);
+    if (!file.is_open()) return false;
+    string baris;
+    getline(file, baris); // Lewati header
+    while (getline(file, baris)) {
+        stringstream ss(baris);
+        string sel;
+        int kolom = 1;
+        string tgl_temp;
+        double close_temp = 0.0;
+        bool ada_close = false;
+        while (getline(ss, sel, ',')) {
+            if (kolom == 3 && simbol_out.empty()) {
+                simbol_out = sel;
+            } else if (kolom == 4 && sel.size() >= 7) {
+                tgl_temp = sel.substr(0, 7);
+            } else if (kolom == 8 && !sel.empty()) {
+                try {
+                    close_temp = stod(sel);
+                    ada_close = true;
+                } catch (...) {}
+                break;
+            }
+            kolom++;
+        }
+        if (ada_close && close_temp > 0.0 && !tgl_temp.empty()) {
+            tanggal_out.push_back(tgl_temp);
+            close_out.push_back(close_temp);
+        }
+    }
+    return close_out.size() >= 3;
+}
+
+bool muat_koin(const string &nama_file, Koin &k) {
+    vector<string> ym;
+    vector<double> h;
+    string simbol;
+    if (!baca_dataset_kripto(nama_file, simbol, ym, h)) return false;
+
+    k.file = nama_file;
+    k.simbol = simbol;
+    k.S0 = h.back();
+    k.bulan_ini = ym.back();
+    k.bulan_lalu = ym.back();
+    k.harga_lalu = h.front();
+    for (int i = (int)ym.size() - 1; i >= 0; i--) {
+        if (ym[i] != k.bulan_ini) {
+            k.bulan_lalu = ym[i];
+            k.harga_lalu = h[i];
+            break;
+        }
+    }
+    k.mom = (k.S0 - k.harga_lalu) / k.harga_lalu * 100.0;
+
+    double sum_r = 0.0;
+    vector<double> r;
+    r.reserve(h.size());
+    for (size_t i = 1; i < h.size(); i++) {
+        double lr = log(h[i] / h[i - 1]);
+        r.push_back(lr);
+        sum_r += lr;
+    }
+    k.mu = sum_r / r.size();
+    double ss = 0.0;
+    for (double x : r) ss += (x - k.mu) * (x - k.mu);
+    k.sigma = sqrt(ss / (r.size() - 1));
+    return true;
+}
+
+// Kernel Simulasi Monte Carlo (1 rank MPI, OpenMP num_threads)
+void simulasi_koin_lokal(double S0, double mu, double sigma, long long n_local,
+                         int threads, int rank, uint64_t seed_base,
+                         int sampel_rank, double acc[3], vector<double> &sampel) {
+    const double drift = (mu - 0.5 * sigma * sigma) * HARI_PREDIKSI;
+    const double vol = sigma * sqrt((double)HARI_PREDIKSI);
+    double sum = 0.0, sumsq = 0.0, turun = 0.0;
+
+    if (sampel_rank > 0) {
+        sampel.assign(sampel_rank, 0.0);
+    }
+
+    #pragma omp parallel num_threads(threads) reduction(+:sum,sumsq,turun)
+    {
+        int tid = omp_get_thread_num();
+        int nth = omp_get_num_threads();
+
+        long long lo = n_local * tid / nth;
+        long long hi = n_local * (tid + 1) / nth;
+
+        long long s_lo = (long long)sampel_rank * tid / nth;
+        long long s_hi = (long long)sampel_rank * (tid + 1) / nth;
+        long long s_idx = s_lo;
+
+        uint64_t thread_seed = seed_base ^ ((uint64_t)(rank + 1) * 0x9E3779B97F4A7C15ULL)
+                                         ^ ((uint64_t)(tid + 1) * 0xBF58476D1CE4E5B9ULL);
+        FastRNG rng(thread_seed);
+
+        long long i = lo;
+        for (; i + 1 < hi; i += 2) {
+            double z0, z1;
+            rng.next_normal_pair(z0, z1);
+
+            double st0 = S0 * exp(drift + vol * z0);
+            sum += st0;
+            sumsq += st0 * st0;
+            if (st0 < S0) turun += 1.0;
+            if (s_idx < s_hi) sampel[s_idx++] = st0;
+
+            double st1 = S0 * exp(drift + vol * z1);
+            sum += st1;
+            sumsq += st1 * st1;
+            if (st1 < S0) turun += 1.0;
+            if (s_idx < s_hi) sampel[s_idx++] = st1;
+        }
+        if (i < hi) {
+            double z0, z1;
+            rng.next_normal_pair(z0, z1);
+            double st0 = S0 * exp(drift + vol * z0);
+            sum += st0;
+            sumsq += st0 * st0;
+            if (st0 < S0) turun += 1.0;
+            if (s_idx < s_hi) sampel[s_idx++] = st0;
+        }
+    }
+
+    acc[0] = sum;
+    acc[1] = sumsq;
+    acc[2] = turun;
+}
+
+double ukur_satu_laptop(const vector<double> &par, int n_koin, long long N_total,
+                         int threads, uint64_t seed) {
+    double acc[3];
+    vector<double> dummy;
+    double t0 = omp_get_wtime();
+    for (int k = 0; k < n_koin; k++) {
+        simulasi_koin_lokal(par[3 * k], par[3 * k + 1], par[3 * k + 2],
+                            N_total, threads, 0, seed + k, 0, acc, dummy);
+    }
+    return omp_get_wtime() - t0;
+}
+
+int main(int argc, char *argv[]) {
+    MPI_Init(&argc, &argv);
+
+    int rank, size;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    char pname[MPI_MAX_PROCESSOR_NAME];
+    int nlen = 0;
+    MPI_Get_processor_name(pname, &nlen);
+    string my_host(pname);
+
+    // Parameter konfigurasi
+    int mode = 2;                 // 1 = Cepat (Hybrid saja), 2 = Komparasi Lengkap (Serial vs Thread vs Multi-Laptop)
+    long long N = 2000000;        // Default 2 juta simulasi per koin (cepat untuk dicoba di Dev-C++ / CMD)
+    int threads = 4;              // Default 4 thread OpenMP per laptop
+    bool mode_cli = false;
+    vector<string> cli_files;
+
+    for (int i = 1; i < argc; i++) {
+        string a = argv[i];
+        if (a == "--mode" && i + 1 < argc) {
+            mode = atoi(argv[++i]);
+            mode_cli = true;
+        } else if (a == "--sims" && i + 1 < argc) {
+            N = (long long)stod(argv[++i]);
+            mode_cli = true;
+        } else if (a == "--threads" && i + 1 < argc) {
+            threads = atoi(argv[++i]);
+            mode_cli = true;
+        } else if (a == "--files") {
+            mode_cli = true;
+            while (i + 1 < argc && string(argv[i + 1]).rfind("--", 0) != 0) {
+                cli_files.push_back(argv[++i]);
+            }
+        }
+    }
+
+    // Kumpulkan identitas host semua rank MPI
+    vector<char> all_names((size_t)size * MPI_MAX_PROCESSOR_NAME, 0);
+    MPI_Gather(pname, MPI_MAX_PROCESSOR_NAME, MPI_CHAR,
+               all_names.data(), MPI_MAX_PROCESSOR_NAME, MPI_CHAR, 0, MPI_COMM_WORLD);
+
+    vector<string> rank_hosts(size);
+    int jumlah_laptop_unik = 1;
+    string daftar_host_str;
+    if (rank == 0) {
+        set<string> unik;
+        for (int r = 0; r < size; r++) {
+            rank_hosts[r] = string(&all_names[(size_t)r * MPI_MAX_PROCESSOR_NAME]);
+            if (unik.insert(rank_hosts[r]).second) {
+                daftar_host_str += (daftar_host_str.empty() ? "" : " + ") + rank_hosts[r];
+            }
+        }
+        jumlah_laptop_unik = (int)unik.size();
+    }
+
+    vector<Koin> koin;
+    int n_koin = 0;
+
+    if (rank == 0) {
+        cout << "==============================================================================================\n";
+        cout << " SISTEM KOMPARASI PERFORMA PARALEL (SERIAL vs OPENMP vs HYBRID MPI) & ANALISIS KRIPTO\n";
+        cout << " Klaster Aktif : " << daftar_host_str << " (" << jumlah_laptop_unik << " Laptop | " << size << " Rank MPI)\n";
+        cout << " Core Logis CPU: " << omp_get_max_threads() << " thread tersedia di " << my_host << "\n";
+        cout << "==============================================================================================\n";
+
+        if (mode_cli) {
+            vector<string> daftar_pakai = cli_files;
+            if (daftar_pakai.empty()) {
+                daftar_pakai = {
+                    "coin_Bitcoin.csv", "coin_Ethereum.csv", "coin_BinanceCoin.csv",
+                    "coin_Cardano.csv", "coin_Dogecoin.csv", "coin_XRP.csv",
+                    "coin_Polkadot.csv", "coin_Uniswap.csv", "coin_Litecoin.csv",
+                    "coin_ChainLink.csv", "coin_Solana.csv", "coin_Stellar.csv",
+                    "coin_Cosmos.csv"
+                };
+            }
+            for (const auto &f : daftar_pakai) {
+                Koin k;
+                if (muat_koin(f, k)) koin.push_back(k);
+            }
+        } else {
+            // Deteksi semua dataset kripto yang tersedia di folder kerja
+            vector<string> kandidat = {
+                "coin_Bitcoin.csv", "coin_Ethereum.csv", "coin_BinanceCoin.csv",
+                "coin_Cardano.csv", "coin_Dogecoin.csv", "coin_XRP.csv",
+                "coin_Polkadot.csv", "coin_Uniswap.csv", "coin_Litecoin.csv",
+                "coin_ChainLink.csv", "coin_Solana.csv", "coin_Stellar.csv",
+                "coin_Cosmos.csv"
+            };
+            vector<Koin> tersedia;
+            for (const auto &f : kandidat) {
+                Koin k;
+                if (muat_koin(f, k)) tersedia.push_back(k);
+            }
+
+            if (!tersedia.empty()) {
+                cout << "\n[1] PILIH DATASET KRIPTO YANG AKAN DIUJI:\n";
+                for (size_t i = 0; i < tersedia.size(); i++) {
+                    cout << "    " << setw(2) << (i + 1) << ". " << left << setw(22) << tersedia[i].file
+                         << " (" << tersedia[i].simbol << ")\n";
+                }
+                cout << "    Ketik '0' untuk SEMUA file di atas, atau ketik nomor dipisah spasi (misal: 1 2 5): ";
+                string baris_pilih;
+                getline(cin >> ws, baris_pilih);
+
+                if (baris_pilih == "0" || baris_pilih.empty()) {
+                    koin = tersedia;
+                } else {
+                    stringstream ss(baris_pilih);
+                    int idx;
+                    set<int> sudah;
+                    while (ss >> idx) {
+                        if (idx >= 1 && idx <= (int)tersedia.size() && sudah.insert(idx).second) {
+                            koin.push_back(tersedia[idx - 1]);
+                        }
+                    }
+                    if (koin.empty()) koin = tersedia;
+                }
+            }
+
+            cout << "    Apakah ingin menambahkan nama file CSV lain secara manual? (y/n): ";
+            char tambah = 'n';
+            if (cin >> tambah && (tambah == 'y' || tambah == 'Y')) {
+                cout << "    Masukkan nama file CSV (ketik 'selesai' jika cukup):\n";
+                while (true) {
+                    string fn;
+                    cout << "      Nama file: ";
+                    cin >> fn;
+                    if (fn == "selesai" || fn == "SELESAI") break;
+                    Koin k;
+                    if (muat_koin(fn, k)) {
+                        koin.push_back(k);
+                        cout << "      [OK] Berhasil memuat " << k.simbol << " (" << fn << ")\n";
+                    } else {
+                        cout << "      [!] File '" << fn << "' tidak ditemukan / format tidak sesuai.\n";
+                    }
+                }
+            }
+
+            if (!koin.empty()) {
+                cout << "\n[2] PILIH SKENARIO PENGUJIAN (USE CASE):\n";
+                cout << "    1. Uji Cepat Hybrid (Hanya jalankan konfigurasi aktif -> selesai sangat cepat)\n";
+                cout << "    2. Komparasi Lengkap (Uji Serial 1 Thread vs Variasi Thread OpenMP vs Multi-Laptop)\n";
+                cout << "    Pilihan Anda (1/2) [default 2]: ";
+                int pil_mode = 2;
+                if (cin >> pil_mode && (pil_mode == 1 || pil_mode == 2)) mode = pil_mode;
+
+                cout << "\n[3] ATUR BEBAN SIMULASI & JUMLAH THREAD:\n";
+                cout << "    Jumlah simulasi per koin (misal 1000000 untuk cepat, 5000000 untuk akurasi) [0 = 2000000]: ";
+                long long in_n = 0;
+                if (cin >> in_n && in_n >= 10000) N = in_n;
+
+                cout << "    Jumlah thread OpenMP per laptop (misal 2, 4, atau 8) [0 = 4]: ";
+                int in_t = 0;
+                if (cin >> in_t && in_t >= 1) threads = in_t;
+            }
+        }
+
+        if (threads < 1) threads = 4;
+        if (N < 10000) N = 2000000;
+        n_koin = (int)koin.size();
+    }
+
+    // Broadcast seluruh parameter ke semua laptop
+    MPI_Bcast(&n_koin, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    if (n_koin == 0) {
+        if (rank == 0) cout << "\n[ERROR] Tidak ada file dataset CSV valid di folder kerja Rank 0.\n";
+        MPI_Finalize();
+        return 0;
+    }
+    MPI_Bcast(&mode, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    MPI_Bcast(&N, 1, MPI_LONG_LONG, 0, MPI_COMM_WORLD);
+    MPI_Bcast(&threads, 1, MPI_INT, 0, MPI_COMM_WORLD);
+
+    vector<double> par(3 * n_koin);
+    if (rank == 0) {
+        for (int k = 0; k < n_koin; k++) {
+            par[3 * k]     = koin[k].S0;
+            par[3 * k + 1] = koin[k].mu;
+            par[3 * k + 2] = koin[k].sigma;
+        }
+    }
+    MPI_Bcast(par.data(), 3 * n_koin, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    omp_set_dynamic(0);
+
+    // Pemanasan (warm-up) singkat
+    {
+        double acc_w[3];
+        vector<double> dum_w;
+        simulasi_koin_lokal(par[0], par[1], par[2], 100000, threads, rank, 999, 0, acc_w, dum_w);
+    }
+
+    vector<BarisBenchmark> tabel_bench;
+    double t_serial = 0.0;
+
+    // =========================================================================
+    // MODE 2: PENGUKURAN BASELINE SERIAL & VARIASI THREAD DI 1 LAPTOP (RANK 0)
+    // =========================================================================
+    if (rank == 0 && mode == 2) {
+        cout << "\n[Tahap 1/2] Mengukur pembanding pada 1 Laptop (" << my_host << ") untuk "
+             << n_koin << " koin (" << (N * n_koin) << " total skenario)...\n";
+
+        t_serial = ukur_satu_laptop(par, n_koin, N, 1, 10001ULL);
+        tabel_bench.push_back({"Serial (1 Laptop, 1 Thread)", 1, 1, 1, t_serial, 1.0, 100.0});
+        cout << "  -> Serial (1 Thread)         : " << fixed << setprecision(4) << t_serial << " detik\n";
+
+        vector<int> daftar_t;
+        if (threads >= 2) daftar_t.push_back(2);
+        if (threads > 2) daftar_t.push_back(threads);
+
+        for (int t_uji : daftar_t) {
+            double t_omp = ukur_satu_laptop(par, n_koin, N, t_uji, 20001ULL + t_uji);
+            double sp = t_serial / t_omp;
+            double ef = (sp / (double)t_uji) * 100.0;
+            string nama_sken = "Paralel OpenMP (1 Laptop, " + to_string(t_uji) + " Thread)";
+            tabel_bench.push_back({nama_sken, 1, t_uji, t_uji, t_omp, sp, ef});
+            cout << "  -> OpenMP (" << t_uji << " Thread)         : " << fixed << setprecision(4)
+                 << t_omp << " detik (Speedup: " << setprecision(2) << sp << "x)\n";
+        }
+    }
+
+    // =========================================================================
+    // EKSEKUSI UTAMA HYBRID MPI + OPENMP (1 ATAU MULTI-LAPTOP)
+    // =========================================================================
+    if (rank == 0) {
+        cout << "\n" << (mode == 2 ? "[Tahap 2/2] " : "[Eksekusi] ")
+             << "Menjalankan Hybrid MPI + OpenMP (" << jumlah_laptop_unik
+             << " Laptop x " << threads << " Thread = " << (size * threads) << " Worker)...\n";
+    }
+
+    long long n_local = N / size + (rank < (N % size) ? 1 : 0);
+    int sampel_rank = max(100, VAR_SAMPLES / size);
+    long long total_sampel_var = (long long)sampel_rank * size;
+
+    vector<double> acc_lokal(3 * n_koin, 0.0);
+    vector<double> acc_global(3 * n_koin, 0.0);
+    size_t blok_sampel = (size_t)n_koin * sampel_rank;
+    vector<double> samp_lokal(blok_sampel, 0.0);
+    vector<double> samp_global(rank == 0 ? blok_sampel * size : 1, 0.0);
+
+    MPI_Barrier(MPI_COMM_WORLD);
+    double t_mpi_start = MPI_Wtime();
+    double t_komputasi_lokal = 0.0;
+
+    for (int k = 0; k < n_koin; k++) {
+        double acc[3];
+        vector<double> s_koin;
+        double tk0 = omp_get_wtime();
+        simulasi_koin_lokal(par[3 * k], par[3 * k + 1], par[3 * k + 2],
+                            n_local, threads, rank, 50001ULL + k, sampel_rank, acc, s_koin);
+        t_komputasi_lokal += (omp_get_wtime() - tk0);
+
+        for (int j = 0; j < 3; j++) acc_lokal[3 * k + j] = acc[j];
+        copy(s_koin.begin(), s_koin.end(), samp_lokal.begin() + (size_t)k * sampel_rank);
+    }
+
+    MPI_Reduce(acc_lokal.data(), acc_global.data(), 3 * n_koin, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Gather(samp_lokal.data(), (int)blok_sampel, MPI_DOUBLE,
+               samp_global.data(), (int)blok_sampel, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+
+    double t_hybrid_total = MPI_Wtime() - t_mpi_start;
+
+    vector<double> semua_waktu_rank(size, 0.0);
+    vector<long long> semua_beban_rank(size, 0);
+    long long total_beban_rank = n_local * n_koin;
+    MPI_Gather(&t_komputasi_lokal, 1, MPI_DOUBLE, semua_waktu_rank.data(), 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    MPI_Gather(&total_beban_rank, 1, MPI_LONG_LONG, semua_beban_rank.data(), 1, MPI_LONG_LONG, 0, MPI_COMM_WORLD);
+
+    if (rank == 0) {
+        int total_worker = size * threads;
+        double sp_hybrid = (mode == 2 && t_serial > 0.0) ? (t_serial / t_hybrid_total) : 1.0;
+        double ef_hybrid = (mode == 2 && t_serial > 0.0) ? ((sp_hybrid / (double)total_worker) * 100.0) : 100.0;
+
+        string nama_hybrid = (jumlah_laptop_unik > 1)
+            ? ("Hybrid MPI+OpenMP (" + to_string(jumlah_laptop_unik) + " Laptop x " + to_string(threads) + " Thread)")
+            : ("MPI+OpenMP (" + to_string(size) + " Rank x " + to_string(threads) + " Thread)");
+
+        tabel_bench.push_back({nama_hybrid, jumlah_laptop_unik, threads, total_worker,
+                               t_hybrid_total, sp_hybrid, ef_hybrid});
+
+        // =====================================================================
+        // TABEL 1: RINGKASAN PERFORMA & DISTRIBUSI BEBAN
+        // =====================================================================
+        cout << "\n" << string(94, '=') << "\n";
+        cout << " TABEL 1: HASIL PENGUKURAN PERFORMA KOMPUTASI (" << n_koin << " Koin | " << N << " Simulasi/Koin)\n";
+        cout << string(94, '=') << "\n";
+        cout << left << setw(42) << "Skenario Eksekusi"
+             << setw(11) << "Worker"
+             << setw(15) << "Waktu (dtk)"
+             << setw(13) << "Speedup"
+             << "Efisiensi\n";
+        cout << string(94, '-') << "\n";
+
+        for (const auto &b : tabel_bench) {
+            char w_str[24], sp_str[24], ef_str[24];
+            snprintf(w_str, sizeof(w_str), "%.4f s", b.waktu_detik);
+            if (mode == 2) {
+                snprintf(sp_str, sizeof(sp_str), "%.2fx", b.speedup);
+                snprintf(ef_str, sizeof(ef_str), "%.1f%%", b.efisiensi_persen);
+            } else {
+                snprintf(sp_str, sizeof(sp_str), "-");
+                snprintf(ef_str, sizeof(ef_str), "-");
+            }
+            cout << left << setw(42) << b.skenario
+                 << setw(11) << b.total_worker
+                 << setw(15) << w_str
+                 << setw(13) << sp_str
+                 << ef_str << "\n";
+        }
+        cout << string(94, '-') << "\n";
+        cout << " Rincian Distribusi Beban per Laptop (Rank MPI):\n";
+        for (int r = 0; r < size; r++) {
+            double persen_beban = 100.0 * (double)semua_beban_rank[r] / (double)(N * n_koin);
+            cout << "   * Node " << r << " (" << rank_hosts[r] << ") : "
+                 << semua_beban_rank[r] << " skenario (" << fixed << setprecision(1) << persen_beban
+                 << "%) | Waktu komputasi lokal = " << setprecision(4) << semua_waktu_rank[r] << " detik\n";
+        }
+        cout << string(94, '=') << "\n";
+
+        // =====================================================================
+        // TABEL 2: LAPORAN ANALISIS KRIPTO & VALIDASI NUMERIK
+        // =====================================================================
+        vector<HasilKoin> H(n_koin);
+        for (int k = 0; k < n_koin; k++) {
+            double S0 = par[3 * k], mu = par[3 * k + 1], sg = par[3 * k + 2];
+            double drift = (mu - 0.5 * sg * sg) * HARI_PREDIKSI;
+            double vol = sg * sqrt((double)HARI_PREDIKSI);
+
+            double sum = acc_global[3 * k];
+            double sumsq = acc_global[3 * k + 1];
+            double turun = acc_global[3 * k + 2];
+
+            HasilKoin &hk = H[k];
+            hk.mean_mc = sum / (double)N;
+            double var = max(0.0, (sumsq / (double)N - hk.mean_mc * hk.mean_mc) * (double)N / ((double)N - 1.0));
+            double se_mean = sqrt(var / (double)N);
+            hk.mean_eksak = S0 * exp(mu * HARI_PREDIKSI);
+            hk.z_mean = (se_mean > 0.0) ? (hk.mean_mc - hk.mean_eksak) / se_mean : 0.0;
+
+            hk.pturun_mc = turun / (double)N;
+            hk.pturun_eksak = Phi(-drift / vol);
+            double se_p = sqrt(hk.pturun_eksak * (1.0 - hk.pturun_eksak) / (double)N);
+            hk.z_pturun = (se_p > 0.0) ? (hk.pturun_mc - hk.pturun_eksak) / se_p : 0.0;
+
+            vector<double> g;
+            g.reserve(total_sampel_var);
+            for (int r = 0; r < size; r++) {
+                const double *ptr = &samp_global[(size_t)r * blok_sampel + (size_t)k * sampel_rank];
+                g.insert(g.end(), ptr, ptr + sampel_rank);
+            }
+            size_t idx05 = (size_t)(0.05 * g.size());
+            nth_element(g.begin(), g.begin() + idx05, g.end());
+            hk.var5_mc = g[idx05];
+            hk.var5_eksak = S0 * exp(drift + vol * Z05);
+            hk.valid = (fabs(hk.z_mean) < 3.5 && fabs(hk.z_pturun) < 3.5);
+        }
+
+        double btc_mom = 0.0;
+        bool ada_btc = false;
+        for (const auto &k : koin) {
+            if (k.simbol == "BTC") { btc_mom = k.mom; ada_btc = true; break; }
+        }
+
+        cout << "\n" << string(106, '=') << "\n";
+        cout << " TABEL 2: LAPORAN ANALISIS KOMPARASI KRIPTO & PREDIKSI 30 HARI\n";
+        cout << string(106, '=') << "\n";
+        cout << left << setw(7) << "Koin"
+             << setw(20) << "Bulan Lalu"
+             << setw(20) << "Bulan Ini"
+             << setw(10) << "MoM"
+             << setw(11) << "vs BTC"
+             << setw(15) << "Prediksi 30H"
+             << setw(14) << "Worst VaR5"
+             << "P(Turun)\n";
+        cout << string(106, '-') << "\n";
+
+        for (int k = 0; k < n_koin; k++) {
+            const Koin &c = koin[k];
+            char b_lalu[32], b_ini[32], mom_s[16], vs_s[16], pred_s[24], var_s[24], pt_s[16];
+            snprintf(b_lalu, sizeof(b_lalu), "%s:$%.2f", c.bulan_lalu.c_str(), c.harga_lalu);
+            snprintf(b_ini, sizeof(b_ini), "%s:$%.2f", c.bulan_ini.c_str(), c.S0);
+            snprintf(mom_s, sizeof(mom_s), "%+.2f%%", c.mom);
+            if (!ada_btc) snprintf(vs_s, sizeof(vs_s), "N/A");
+            else if (c.simbol == "BTC") snprintf(vs_s, sizeof(vs_s), "ACUAN");
+            else snprintf(vs_s, sizeof(vs_s), "%+.2f%%", c.mom - btc_mom);
+            snprintf(pred_s, sizeof(pred_s), "$%.2f", H[k].mean_mc);
+            snprintf(var_s, sizeof(var_s), "$%.2f", H[k].var5_mc);
+            snprintf(pt_s, sizeof(pt_s), "%.1f%%", H[k].pturun_mc * 100.0);
+
+            cout << left << setw(7) << c.simbol
+                 << setw(20) << b_lalu
+                 << setw(20) << b_ini
+                 << setw(10) << mom_s
+                 << setw(11) << vs_s
+                 << setw(15) << pred_s
+                 << setw(14) << var_s
+                 << pt_s << "\n";
+        }
+        cout << string(106, '=') << "\n";
+
+        // Ekspor hasil ke CSV
+        {
+            ofstream fb("hasil_benchmark_komparasi.csv");
+            fb << "Skenario,Jumlah_Laptop,Thread_Per_Laptop,Total_Worker,Jumlah_Koin,Simulasi_Per_Koin,Waktu_Detik,Speedup,Efisiensi_Persen\n";
+            for (const auto &b : tabel_bench) {
+                fb << "\"" << b.skenario << "\"," << b.jumlah_laptop << "," << b.thread_per_laptop << ","
+                   << b.total_worker << "," << n_koin << "," << N << ","
+                   << fixed << setprecision(6) << b.waktu_detik << ","
+                   << setprecision(4) << b.speedup << "," << setprecision(2) << b.efisiensi_persen << "\n";
+            }
+        }
+        {
+            ofstream fc("hasil_analisis_crypto.csv");
+            fc << "Koin,Bulan_Lalu,Harga_Lalu,Bulan_Ini,Harga_Ini,MoM_Persen,Prediksi_30Hari,Prediksi_Eksak_GBM,Worst_VaR5,Peluang_Turun_Persen,Status_Validasi\n";
+            for (int k = 0; k < n_koin; k++) {
+                const Koin &c = koin[k];
+                fc << c.simbol << "," << c.bulan_lalu << "," << c.harga_lalu << ","
+                   << c.bulan_ini << "," << c.S0 << "," << c.mom << ","
+                   << H[k].mean_mc << "," << H[k].mean_eksak << ","
+                   << H[k].var5_mc << "," << (H[k].pturun_mc * 100.0) << ","
+                   << (H[k].valid ? "VALID" : "CEK") << "\n";
+            }
+        }
+        cout << "[INFO] Tersimpan otomatis: 'hasil_benchmark_komparasi.csv' dan 'hasil_analisis_crypto.csv'\n";
+    }
+
+    MPI_Finalize();
+    return 0;
+}
